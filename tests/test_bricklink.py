@@ -153,6 +153,14 @@ class ConfigDirTest(Sandbox):
         self.put(self.home / ".openclaw" / "bricklink")  # once moved, the new folder wins
         self.assertEqual(bl._config_dir(), self.home / ".openclaw" / "bricklink")
 
+    def test_workspace_found_from_the_script_location(self):
+        ws = self.root / "custom-ws"
+        script = ws / "skills" / "bricklink" / "scripts" / "bricklink.py"
+        script.parent.mkdir(parents=True)
+        self.put(ws / "bricklink")
+        with mock.patch.object(bl, "__file__", str(script)):
+            self.assertEqual(bl._config_dir(), ws / "bricklink")
+
     def test_openclaw_workspace_env(self):
         ws = self.root / "ws"
         self.put(ws / "bricklink", "invoice-template.html", "<style>x</style>")

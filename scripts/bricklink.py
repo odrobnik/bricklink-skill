@@ -82,16 +82,19 @@ def _legacy_dirs() -> list[Path]:
         v = _env(name)
         if v:
             roots.append(Path(v).expanduser())
-    # OpenClaw runs commands inside its workspace, which holds a skills/ folder.
+    # The workspace holds a skills/ folder: OpenClaw runs commands inside it, and the
+    # skill itself is usually installed in <workspace>/skills/bricklink.
     pwd = _env("PWD")
-    d = Path(pwd) if pwd else Path.cwd()
-    for _ in range(6):
-        if (d / "skills").is_dir() and (d / "bricklink").is_dir():
-            roots.append(d)
-            break
-        if d.parent == d:
-            break
-        d = d.parent
+    script = Path(__file__).absolute().parent
+    for start in (Path(pwd) if pwd else Path.cwd(), script, script.resolve()):
+        d = start
+        for _ in range(6):
+            if (d / "skills").is_dir() and (d / "bricklink").is_dir():
+                roots.append(d)
+                break
+            if d.parent == d:
+                break
+            d = d.parent
     home = Path.home()
     roots += [home / "clawd", home / ".openclaw" / "workspace"]
     return [r / "bricklink" for r in roots]
