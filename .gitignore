@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 templates/
+# Credentials belong in ~/.openclaw/bricklink/, never in the repository
+config.json
+invoice-template.html
+.env
