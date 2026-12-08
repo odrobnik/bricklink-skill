@@ -1,50 +1,164 @@
 #!/usr/bin/env python3
+"""BrickLink Store API CLI with OAuth 1.0 request signing.
+
+Prints BrickLink's JSON response on stdout. On failure it prints one JSON document
+{"error": {"code", "message", "description"}} on stdout, a short message on stderr,
+and exits 1 (2 for usage errors).
+
+Credentials come from config.json in the config folder ($BRICKLINK_SKILL_CONFIG_DIR,
+else $OPENCLAW_STATE_DIR/bricklink, else ~/.openclaw/bricklink); the BRICKLINK_* env
+vars override it. Python 3.9+ standard library only.
+"""
 from __future__ import annotations
 
 import argparse
 import base64
+import datetime as _dt
 import hashlib
 import hmac
 import json
 import os
+import secrets
 import signal
-import random
+import sys
+import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 import html as _html
 
 
+VERSION = "1.5.0"
 API_BASE_DEFAULT = "https://api.bricklink.com/api/store/v1"
+USER_AGENT = f"bricklink-skill/{VERSION}"
+
+# Files the skill keeps in its config folder.
+CONFIG_FILE_NAME = "config.json"
+INVOICE_TEMPLATE_NAME = "invoice-template.html"
 
 
-def _find_workspace_root() -> Path:
-    """Walk up from script location to find workspace root (parent of 'skills/')."""
-    env = os.environ.get("BRICKLINK_WORKSPACE")
-    if env:
-        return Path(env)
-    
-    # Use $PWD (preserves symlinks) instead of Path.cwd() (resolves them).
-    pwd_env = os.environ.get("PWD")
-    cwd = Path(pwd_env) if pwd_env else Path.cwd()
-    d = cwd
+class CliError(Exception):
+    """A failure reported as {"error": {...}} on stdout and exit status 1."""
+
+    def __init__(self, message: str, code: Any = "error", description: str = "", response: Any = None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.description = description
+        self.response = response
+
+    def to_json(self) -> dict:
+        err: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.description:
+            err["description"] = self.description
+        out: dict[str, Any] = {"error": err}
+        if self.response is not None:
+            out["response"] = self.response
+        return out
+
+
+# ------------------------- folders -------------------------
+
+def _env(name: str) -> Optional[str]:
+    v = os.environ.get(name)
+    if v is None:
+        return None
+    v = v.strip()
+    return v or None
+
+
+def _has_skill_files(folder: Path) -> bool:
+    return (folder / CONFIG_FILE_NAME).is_file() or (folder / INVOICE_TEMPLATE_NAME).is_file()
+
+
+def _legacy_dirs() -> list[Path]:
+    """Folders used before 1.5.0, when config lived in the OpenClaw workspace (<workspace>/bricklink)."""
+    roots: list[Path] = []
+    for name in ("BRICKLINK_WORKSPACE", "OPENCLAW_WORKSPACE"):
+        v = _env(name)
+        if v:
+            roots.append(Path(v).expanduser())
+    # OpenClaw runs commands inside its workspace, which holds a skills/ folder.
+    pwd = _env("PWD")
+    d = Path(pwd) if pwd else Path.cwd()
     for _ in range(6):
-        if (d / "skills").is_dir() and d != d.parent:
-            return d
-        parent = d.parent
-        if parent == d:
+        if (d / "skills").is_dir() and (d / "bricklink").is_dir():
+            roots.append(d)
             break
-        d = parent
-
-    d = Path(__file__).resolve().parent
-    for _ in range(6):
-        if (d / "skills").is_dir() and d != d.parent:
-            return d
+        if d.parent == d:
+            break
         d = d.parent
-    return Path.cwd()
+    home = Path.home()
+    roots += [home / "clawd", home / ".openclaw" / "workspace"]
+    return [r / "bricklink" for r in roots]
+
+
+def _config_dir() -> Path:
+    """Where config.json and invoice-template.html live.
+
+    1. $BRICKLINK_SKILL_CONFIG_DIR, if set
+    2. $OPENCLAW_STATE_DIR/bricklink, if set and it holds the files
+    3. ~/.openclaw/bricklink, if it holds the files
+    4. the pre-1.5.0 workspace folder (<workspace>/bricklink), until its files move
+    5. otherwise $OPENCLAW_STATE_DIR/bricklink if set, else ~/.openclaw/bricklink
+    """
+    custom = _env("BRICKLINK_SKILL_CONFIG_DIR")
+    if custom:
+        return Path(custom).expanduser()
+    default = Path.home() / ".openclaw" / "bricklink"
+    state = _env("OPENCLAW_STATE_DIR")
+    moved = Path(state).expanduser() / "bricklink" if state else None
+    if moved is not None and _has_skill_files(moved):
+        return moved
+    if _has_skill_files(default):
+        return default
+    for legacy in _legacy_dirs():
+        if _has_skill_files(legacy):
+            return legacy
+    return moved if moved is not None else default
+
+
+def _temp_dir() -> Path:
+    return Path("/tmp") if os.name == "posix" and Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+
+
+def _allowed_file_roots() -> list[Path]:
+    """Files may be read (--file) and written (--out) only under these folders."""
+    roots: list[Path] = []
+    pwd = _env("PWD")
+    roots.append(Path(pwd) if pwd else Path.cwd())
+    roots.append(Path.cwd())
+    ws = _env("OPENCLAW_WORKSPACE")
+    if ws:
+        roots.append(Path(ws).expanduser())
+    roots.append(_temp_dir())
+    roots.append(Path(tempfile.gettempdir()))
+    seen: list[Path] = []
+    for r in roots:
+        rr = r.resolve()
+        if rr not in seen and rr != Path(rr.anchor):  # never allow the whole disk
+            seen.append(rr)
+    return seen
+
+
+def _inside(p: Path, root: Path) -> bool:
+    return p == root or root in p.parents
+
+
+def _safe_path(raw: str, purpose: str) -> Path:
+    p = Path(raw).expanduser().resolve()
+    roots = _allowed_file_roots()
+    if any(_inside(p, r) for r in roots):
+        return p
+    raise CliError(
+        f"Refusing to {purpose} '{raw}': it must be inside the current folder or a temp folder",
+        "path_not_allowed",
+        "Allowed: " + ", ".join(str(r) for r in roots),
+    )
 
 # Quiet broken pipe behavior when piping to `head` etc.
 try:
@@ -62,7 +176,7 @@ def _pct(s: Any) -> str:
 
 def _nonce(n: int = 16) -> str:
     alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-    return "".join(random.choice(alphabet) for _ in range(n))
+    return "".join(secrets.choice(alphabet) for _ in range(n))
 
 
 def _normalize_base_url(url: str) -> str:
@@ -138,64 +252,58 @@ class Creds:
     token_secret: str
 
 
-def _env(name: str) -> str | None:
-    v = os.environ.get(name)
-    if v is None:
-        return None
-    v = v.strip()
-    return v or None
+_CRED_FIELDS = (
+    # (field, env var, accepted config.json keys)
+    ("consumer_key", "BRICKLINK_CONSUMER_KEY", ("consumer_key", "consumerKey")),
+    ("consumer_secret", "BRICKLINK_CONSUMER_SECRET", ("consumer_secret", "consumerSecret")),
+    ("token_value", "BRICKLINK_TOKEN_VALUE", ("token_value", "tokenValue")),
+    ("token_secret", "BRICKLINK_TOKEN_SECRET", ("token_secret", "tokenSecret")),
+)
 
 
-def _load_creds_from_json(path: str) -> Creds | None:
+def _read_config(path: Path) -> dict[str, str]:
+    """The credentials found in config.json (flat or nested under "oauth"); {} if there is none."""
+    if not path.is_file():
+        return {}
     try:
-        obj = json.loads(open(path, "r", encoding="utf-8").read())
-    except Exception:
-        return None
-
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise CliError(f"Cannot read {path}: {e}", "invalid_config")
     if not isinstance(obj, dict):
-        return None
-
-    # Accept either flat keys or nested under "oauth".
+        raise CliError(f"{path} must contain a JSON object", "invalid_config")
+    if os.name == "posix":
+        try:
+            if path.stat().st_mode & 0o077:
+                print(f"Warning: {path} can be read by other users; run: chmod 600 '{path}'", file=sys.stderr)
+        except OSError:
+            pass
     src = obj.get("oauth") if isinstance(obj.get("oauth"), dict) else obj
+    found: dict[str, str] = {}
+    for field, _env_name, keys in _CRED_FIELDS:
+        for k in keys:
+            v = src.get(k)
+            if isinstance(v, str) and v.strip():
+                found[field] = v.strip()
+                break
+    return found
 
-    ck = src.get("consumer_key") or src.get("consumerKey")
-    cs = src.get("consumer_secret") or src.get("consumerSecret")
-    tv = src.get("token_value") or src.get("tokenValue")
-    ts = src.get("token_secret") or src.get("tokenSecret")
 
-    if all(isinstance(x, str) and x.strip() for x in (ck, cs, tv, ts)):
-        return Creds(ck.strip(), cs.strip(), tv.strip(), ts.strip())
-    return None
-
-
-def load_creds(args) -> Creds:
-    # 1) Config JSON from workspace/bricklink/config.json only
-    cfg = str(_find_workspace_root() / "bricklink" / "config.json")
-    if os.path.exists(cfg):
-        c = _load_creds_from_json(cfg)
-        if c:
-            return c
-
-    # 2) Env vars
-    ck = _env("BRICKLINK_CONSUMER_KEY")
-    cs = _env("BRICKLINK_CONSUMER_SECRET")
-    tv = _env("BRICKLINK_TOKEN_VALUE")
-    ts = _env("BRICKLINK_TOKEN_SECRET")
-
-    missing = [k for k, v in {
-        "BRICKLINK_CONSUMER_KEY": ck,
-        "BRICKLINK_CONSUMER_SECRET": cs,
-        "BRICKLINK_TOKEN_VALUE": tv,
-        "BRICKLINK_TOKEN_SECRET": ts,
-    }.items() if not v]
-
+def load_creds(args=None) -> Creds:
+    """Env vars win over config.json, field by field."""
+    config_file = _config_dir() / CONFIG_FILE_NAME
+    values = _read_config(config_file)
+    for field, env_name, _keys in _CRED_FIELDS:
+        v = _env(env_name)
+        if v:
+            values[field] = v
+    missing = [env_name for field, env_name, _keys in _CRED_FIELDS if not values.get(field)]
     if missing:
-        raise SystemExit(
-            "Missing BrickLink OAuth creds: " + ", ".join(missing) +
-            "\nTip: set env vars or place config.json in workspace/bricklink/"
+        raise CliError(
+            "Missing BrickLink credentials: " + ", ".join(missing),
+            "missing_credentials",
+            f"Put them in {config_file} or set the env vars (see SETUP.md).",
         )
-
-    return Creds(ck, cs, tv, ts)  # type: ignore[arg-type]
+    return Creds(**values)
 
 
 # ------------------------- http -------------------------
@@ -228,7 +336,7 @@ def api_call(
     headers = {
         "Accept": "application/json",
         "Authorization": _auth_header(oauth_params),
-        "User-Agent": "moltbot/bricklink",
+        "User-Agent": USER_AGENT,
     }
     if extra_headers:
         headers.update(extra_headers)
@@ -247,20 +355,46 @@ def api_call(
     except urllib.error.HTTPError as e:
         raw = e.read() if hasattr(e, "read") else b""
         try:
-            payload = json.loads(raw.decode("utf-8", errors="ignore")) if raw else {"error": str(e)}
-        except Exception:
-            payload = {"error": str(e), "body": raw.decode("utf-8", errors="ignore")}
-        raise SystemExit(json.dumps(payload, ensure_ascii=False, indent=2))
+            payload = json.loads(raw.decode("utf-8", errors="ignore")) if raw else None
+        except ValueError:
+            payload = {"raw": raw.decode("utf-8", errors="ignore")}
+        _raise_for_meta(payload, http_status=e.code, reason=str(e.reason))
+        raise CliError(f"HTTP {e.code}: {e.reason}", e.code, response=payload)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        reason = getattr(e, "reason", e)
+        raise CliError(f"Cannot reach BrickLink: {reason}", "network_error")
 
     if b"" == raw:
         return None
 
     # BrickLink returns JSON
     try:
-        return json.loads(raw.decode("utf-8"))
-    except Exception:
-        # Fallback
+        payload = json.loads(raw.decode("utf-8"))
+    except ValueError:
         return {"contentType": ct, "raw": raw.decode("utf-8", errors="ignore")}
+
+    # BrickLink often answers errors with HTTP 200 and the real status in meta.code.
+    _raise_for_meta(payload)
+    return payload
+
+
+def _raise_for_meta(payload: Any, http_status: Optional[int] = None, reason: str = "") -> None:
+    """Raise CliError when BrickLink's meta.code (or the HTTP status) is not 2xx."""
+    meta = payload.get("meta") if isinstance(payload, dict) else None
+    code: Any = None
+    if isinstance(meta, dict):
+        code = meta.get("code")
+    if code is None:
+        code = http_status
+    try:
+        ok = code is None or 200 <= int(code) < 300
+    except (TypeError, ValueError):
+        ok = False
+    if ok:
+        return
+    message = str((meta or {}).get("message") or reason or "BrickLink API error")
+    description = str((meta or {}).get("description") or "")
+    raise CliError(message, code, description, response=payload)
 
 
 # ------------------------- rendering -------------------------
@@ -312,7 +446,7 @@ def _item_image_url(item_type: str, item_no: str, color_id: int | None) -> str |
 
 def _fetch_data_uri(url: str) -> str | None:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "moltbot/bricklink"})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=20) as r:
             data = r.read()
             ct = r.headers.get("Content-Type", "image/jpeg").split(";")[0].strip() or "image/jpeg"
@@ -323,8 +457,8 @@ def _fetch_data_uri(url: str) -> str | None:
 
 
 def _invoice_template_css() -> str:
-    """Extract CSS from workspace/bricklink/invoice-template.html, falling back to built-in styles."""
-    template_path = _find_workspace_root() / "bricklink" / "invoice-template.html"
+    """Extract CSS from invoice-template.html in the config folder, falling back to built-in styles."""
+    template_path = _config_dir() / INVOICE_TEMPLATE_NAME
     fallback = """
         body { font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif; line-height: 1.4; color: #333; background: #f5f5f5; padding: 20px; }
         .invoice { max-width: 800px; margin: 0 auto; background: white; padding: 40px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); border-radius: 8px; }
@@ -542,8 +676,8 @@ def render_order_invoice_html(order: dict, batches: list[list[dict]]) -> str:
             return ""
         try:
             dt = _dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
-            return dt.strftime("%B %-d, %Y")
-        except Exception:
+            return f"{dt:%B} {dt.day}, {dt.year}"
+        except ValueError:
             return str(s)
 
     def _fmt_money(v: Any) -> str:
@@ -575,12 +709,16 @@ def render_order_invoice_html(order: dict, batches: list[list[dict]]) -> str:
         except Exception:
             line_total = unit_price
 
+        desc_html = (
+            "<div style='margin-top:4px;color:#666;font-size:12px;'>" + _html_escape(desc) + "</div>"
+            if desc else ""
+        )
         rows.append(
             "<tr>"
             "<td>"
             f"<strong>{_html_escape(item_name)}</strong>"
             f"<span class='part-number'>{_html_escape(item_type)} #{_html_escape(item_no)} · {_html_escape(color_name)}</span>"
-            f"{f'<div style=\"margin-top:4px;color:#666;font-size:12px;\">{_html_escape(desc)}</div>' if desc else ''}"
+            f"{desc_html}"
             "</td>"
             f"<td><span class='condition'>{condition}</span></td>"
             f"<td class='right'>{_html_escape(qty)}</td>"
@@ -680,43 +818,32 @@ _INVENTORY_KEYS = {
 
 def _load_batch_file(path_str: str) -> list[dict[str, Any]]:
     """Load and validate a JSON batch file for inventory operations."""
-    p = Path(path_str).resolve()
-
-    # Path restriction: workspace + /tmp only
-    allowed = [Path("/tmp").resolve()]
-    cwd = Path.cwd()
-    if (cwd / "skills").is_dir():
-        allowed.append(cwd.resolve())
-    ws = os.environ.get("OPENCLAW_WORKSPACE")
-    if ws:
-        allowed.append(Path(ws).resolve())
-    if not any(str(p).startswith(str(a) + "/") or p == a for a in allowed):
-        raise SystemExit(f"Refusing to read '{path_str}' — must be inside workspace or /tmp")
+    p = _safe_path(path_str, "read")
 
     # Must be a .json file
     if p.suffix.lower() != ".json":
-        raise SystemExit(f"Batch file must be a .json file, got: {p.name}")
+        raise CliError(f"Batch file must be a .json file, got: {p.name}", "invalid_input")
 
     if not p.is_file():
-        raise SystemExit(f"Batch file not found: {path_str}")
+        raise CliError(f"Batch file not found: {path_str}", "invalid_input")
 
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        raise SystemExit(f"Invalid JSON in batch file: {e}")
+        raise CliError(f"Invalid JSON in batch file: {e}", "invalid_input")
 
     if not isinstance(data, list):
-        raise SystemExit("Batch file must contain a JSON array of inventory objects")
+        raise CliError("Batch file must contain a JSON array of inventory objects", "invalid_input")
     if not data:
-        raise SystemExit("Batch file contains an empty array")
+        raise CliError("Batch file contains an empty array", "invalid_input")
 
     for idx, entry in enumerate(data):
         if not isinstance(entry, dict):
-            raise SystemExit(f"Batch item [{idx}] is not a JSON object")
+            raise CliError(f"Batch item [{idx}] is not a JSON object", "invalid_input")
         unknown = set(entry.keys()) - _INVENTORY_KEYS
         if unknown:
-            raise SystemExit(f"Batch item [{idx}] has unknown keys: {', '.join(sorted(unknown))}")
+            raise CliError(f"Batch item [{idx}] has unknown keys: {', '.join(sorted(unknown))}", "invalid_input")
 
     return data
 
@@ -782,7 +909,7 @@ def _validate_inventory_required(body: dict[str, Any], *, index: int | None = No
 
     if missing:
         prefix = f"Inventory[{index}] missing required fields: " if index is not None else "Inventory missing required fields: "
-        raise SystemExit(prefix + ", ".join(missing))
+        raise CliError(prefix + ", ".join(missing), "invalid_input")
 
 
 def _add_inventory_common_args(parser: argparse.ArgumentParser, *, include_item: bool) -> None:
@@ -1056,9 +1183,9 @@ def cmd_post_feedback(args) -> int:
         body["comment"] = str(args.comment)
 
     if not body:
-        raise SystemExit("Feedback body is empty. Provide --order-id/--rating/--comment.")
+        raise CliError("Feedback body is empty. Provide --order-id/--rating/--comment.", "invalid_input")
     if "order_id" not in body or "rating" not in body:
-        raise SystemExit("Feedback requires order_id and rating (use --order-id and --rating).")
+        raise CliError("Feedback requires order_id and rating (use --order-id and --rating).", "invalid_input")
 
     url = f"{base}/feedback"
     data = api_call(creds, "POST", url, body_json=body)
@@ -1076,9 +1203,9 @@ def cmd_reply_feedback(args) -> int:
         body["reply"] = str(args.reply)
 
     if not body:
-        raise SystemExit("Reply body is empty. Provide --reply.")
+        raise CliError("Reply body is empty. Provide --reply.", "invalid_input")
     if "reply" not in body:
-        raise SystemExit("Reply requires reply text (use --reply).")
+        raise CliError("Reply requires reply text (use --reply).", "invalid_input")
 
     fid = int(args.feedback_id)
     url = f"{base}/feedback/{fid}/reply"
@@ -1148,14 +1275,14 @@ def cmd_create_inventory(args) -> int:
         items = _load_batch_file(args.file)
         for idx, entry in enumerate(items):
             _validate_inventory_required(entry, index=idx)
-        print(f"Creating {len(items)} inventory item(s)…", file=__import__('sys').stderr)
+        print(f"Creating {len(items)} inventory item(s)…", file=sys.stderr)
         data = api_call(creds, "POST", url, body_json=items)
     else:
         # Single mode: build from flags
         body: dict[str, Any] = {}
         body = _apply_inventory_flags(body, args, include_item=True)
         if not body:
-            raise SystemExit("Provide item flags (--item-type, --item-no, etc.) or --file for batch.")
+            raise CliError("Provide item flags (--item-type, --item-no, etc.) or --file for batch.", "invalid_input")
         _validate_inventory_required(body)
         data = api_call(creds, "POST", url, body_json=body)
 
@@ -1172,7 +1299,7 @@ def cmd_update_inventory(args) -> int:
     body = _apply_inventory_flags(body, args, include_item=False)
 
     if not body:
-        raise SystemExit("Inventory update body is empty. Provide flags (--quantity, --unit-price, etc.).")
+        raise CliError("Inventory update body is empty. Provide flags (--quantity, --unit-price, etc.).", "invalid_input")
 
     inv_id = int(args.inventory_id)
     url = f"{base}/inventories/{inv_id}"
@@ -1230,6 +1357,9 @@ def cmd_update_order(args) -> int:
             cost[key] = val
     if cost:
         body["cost"] = cost
+
+    if not body:
+        raise CliError("Nothing to update. Provide at least one flag (--remarks, --is-filed, --shipping-..., --cost-...).", "invalid_input")
 
     oid = int(args.order_id)
     url = f"{base}/orders/{oid}"
@@ -1291,7 +1421,7 @@ def _fetch_order_and_batches(args) -> tuple[dict, list[list[dict]]]:
     order_data = order.get("data") if isinstance(order, dict) else None
     batches = items.get("data") if isinstance(items, dict) else None
     if not isinstance(order_data, dict) or not isinstance(batches, list):
-        raise SystemExit("Unexpected API response shape")
+        raise CliError("Unexpected API response shape", "unexpected_response")
 
     norm_batches: list[list[dict]] = []
     for b in batches:
@@ -1301,18 +1431,23 @@ def _fetch_order_and_batches(args) -> tuple[dict, list[list[dict]]]:
 
 
 
+def _write_text(path: str, text: str) -> None:
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError as e:
+        raise CliError(f"Cannot write {path}: {e.strerror or e}", "filesystem_error")
+
+
 def cmd_order_detail_html(args) -> int:
     oid = int(args.order_id)
+    raw_out = args.out or str(_temp_dir() / f"bricklink_order_{oid}_detail.html")
+    out_path = str(_safe_path(raw_out, "write"))  # before any request
+
     order_data, norm_batches = _fetch_order_and_batches(args)
     html = render_order_detail_html(order_data, norm_batches, inline_images=bool(getattr(args, "inline_images", False)))
 
-    from _pathguard import safe_output_path
-
-    raw_out = args.out or f"/tmp/bricklink_order_{oid}_detail.html"
-    out_path = str(safe_output_path(raw_out))
-
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
+    _write_text(out_path, html)
 
     print(out_path)
     return 0
@@ -1321,16 +1456,13 @@ def cmd_order_detail_html(args) -> int:
 
 def cmd_order_invoice_html(args) -> int:
     oid = int(args.order_id)
+    raw_out = args.out or str(_temp_dir() / f"bricklink_order_{oid}_invoice.html")
+    out_path = str(_safe_path(raw_out, "write"))  # before any request
+
     order_data, norm_batches = _fetch_order_and_batches(args)
     html = render_order_invoice_html(order_data, norm_batches)
 
-    from _pathguard import safe_output_path
-
-    raw_out = args.out or f"/tmp/bricklink_order_{oid}_invoice.html"
-    out_path = str(safe_output_path(raw_out))
-
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
+    _write_text(out_path, html)
 
     print(out_path)
     return 0
@@ -1338,6 +1470,7 @@ def cmd_order_invoice_html(args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="BrickLink Store API CLI (OAuth 1.0)")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
 
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -1537,6 +1670,10 @@ def main() -> int:
 
     try:
         return int(args.func(args) or 0)
+    except CliError as e:
+        print(f"Error: {e.message}" + (f" ({e.description})" if e.description else ""), file=sys.stderr)
+        print(json.dumps(e.to_json(), ensure_ascii=False, indent=2))
+        return 1
     except BrokenPipeError:
         # Allow piping to head/grep without stack traces (also silence Python's final stdout flush)
         try:
